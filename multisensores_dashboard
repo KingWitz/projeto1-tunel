@@ -1,0 +1,256 @@
+#define THINGER_SERIAL_DEBUG
+#define _DISABLE_TLS_
+#include <WiFi.h>
+#include <ThingerESP32.h>
+#include <DHT.h>
+
+// 1. Dados do Thinger.io
+#define USERNAME "King_Witz"
+#define DEVICE_ID "esp32_tunel"
+#define DEVICE_CREDENTIAL "fyPfUHd@y!u0x@c7"
+
+// 2. Dados do hotspot do telemóvel (banda 2,4 GHz)
+#define WIFI_SSID "A55 de Afonso"
+#define WIFI_PASSWORD "123234345"
+
+// 3. Definição de Pinos (ESP32-C6)
+const int PIN_MQ2_ANALOG    = 2;   // Saída analógica do MQ-2 (ADC1)
+#define DHTPIN                4    // Sensor DHT22 / AM2302
+#define DHTTYPE               DHT22
+
+const int PINO_VENTOINHA    = 5;   // Sinal digital ON/OFF para o TIP120 da ventoinha (via resistência 1 kΩ)
+const int PINO_BUZZER       = 6;   // Pino S do buzzer
+const int PINO_LED_EMERG    = 7;   // LED de emergência
+const int PINO_SEM_VERDE    = 10;  // Semáforo: Verde
+const int PINO_SEM_VERMELHO = 20;  // Semáforo: Vermelho
+
+const int PIN_IV_ENTRADA    = 18;  // Sensor IV Entrada (+1 carro)
+const int PIN_IV_SAIDA      = 19;  // Sensor IV Saída (-1 carro)
+
+// 4. Limiares de Emergência
+const int LIMIAR_FUMO    = 1500;   // Limiar analógico do MQ-2 (0 a 4095)
+const float TEMP_LIMITE  = 50.0;   // Limiar de temperatura em °C
+
+ThingerESP32 thing(USERNAME, DEVICE_ID, DEVICE_CREDENTIAL);
+DHT dht(DHTPIN, DHTTYPE);
+
+// 5. Variáveis partilhadas com o Dashboard Thinger.io
+float temperatura = 0.0;
+float humidade = 0.0;
+int nivelFumo = 0;
+int carrosNoTunel = 0;
+bool alertaAtivo = false;
+bool ventoinhaLigada = false;
+bool tunelFechado = false;
+bool modoManual = false;
+bool leituraDHTValida = false;
+
+// 6. Temporizadores (millis)
+unsigned long ultimoCicloDHT = 0;
+const unsigned long intervaloDHT = 2000;
+
+unsigned long ultimoCicloSerial = 0;
+const unsigned long intervaloSerial = 1000;
+
+// Ciclo exato do Buzzer e LED de Emergência (1,3s ON / 0,7s OFF)
+unsigned long tempoAnteriorAlarme = 0;
+const unsigned long tempoAlarmeOn  = 1300;
+const unsigned long tempoAlarmeOff = 700;
+bool estadoPulsoAlarme = false;
+
+// Contagem de carros (deteção por flanco + debounce)
+int estadoAnteriorEntrada = HIGH;
+int estadoAnteriorSaida   = HIGH;
+const unsigned long TEMPO_DEBOUNCE = 150;
+unsigned long ultimoTempoEntrada = 0;
+unsigned long ultimoTempoSaida   = 0;
+
+// Função dedicada para cortar o sinal do buzzer sem deixar o pino a flutuar
+void desligarBuzzer() {
+  noTone(PINO_BUZZER);
+  pinMode(PINO_BUZZER, OUTPUT);
+  digitalWrite(PINO_BUZZER, LOW); // Nota: se chiar continuamente em repouso, muda LOW para HIGH
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  analogReadResolution(12); // ADC de 12 bits (0 - 4095)
+
+  pinMode(PIN_IV_ENTRADA, INPUT);
+  pinMode(PIN_IV_SAIDA, INPUT);
+
+  pinMode(PINO_VENTOINHA, OUTPUT);
+  pinMode(PINO_BUZZER, OUTPUT);
+  pinMode(PINO_LED_EMERG, OUTPUT);
+  pinMode(PINO_SEM_VERDE, OUTPUT);
+  pinMode(PINO_SEM_VERMELHO, OUTPUT);
+
+  // Estado inicial seguro (Normal)
+  digitalWrite(PINO_VENTOINHA, LOW);
+  desligarBuzzer();
+  digitalWrite(PINO_LED_EMERG, LOW);
+  digitalWrite(PINO_SEM_VERDE, HIGH);
+  digitalWrite(PINO_SEM_VERMELHO, LOW);
+
+  dht.begin();
+  Serial.println("=== A iniciar Sistema Completo do Tunel + Thinger.io ===");
+
+  // Configuração Wi-Fi e Thinger.io
+  thing.add_wifi(WIFI_SSID, WIFI_PASSWORD);
+
+  // Envia os dados agrupados do túnel para o dashboard
+  thing["tunel"] >> [](pson& out) {
+    out["temperatura"] = temperatura;
+    out["humidade"]    = humidade;
+    out["fumo"]        = nivelFumo;
+    out["carros"]      = carrosNoTunel;
+    out["alerta"]      = alertaAtivo;
+    out["ventoinha"]   = ventoinhaLigada;
+    out["fechado"]     = tunelFechado;
+  };
+
+  // Recurso direto exclusivo para o widget Tachometer do gás
+  thing["fumo_direto"] >> [](pson& out) {
+    out = nivelFumo;
+  };
+
+  // Recebe comandos dos interruptores manuais do dashboard
+  thing["controlo_manual"] << [](pson& in) {
+    if (in.is_empty()) {
+      in["ativo"]        = modoManual;
+      in["ventoinha"]    = ventoinhaLigada;
+      in["fechar_tunel"] = tunelFechado;
+    } else {
+      modoManual = in["ativo"];
+      if (modoManual) {
+        ventoinhaLigada = in["ventoinha"];
+        tunelFechado    = in["fechar_tunel"];
+      }
+    }
+  };
+
+  // Botão no dashboard para repor a contagem de carros a zero
+  thing["reset_carros"] << [](pson& in) {
+    if (!in.is_empty() && (bool)in) {
+      carrosNoTunel = 0;
+    }
+  };
+}
+
+void loop() {
+  // Mantém a comunicação com o Thinger.io ativa
+  thing.handle();
+
+  unsigned long agora = millis();
+
+  // 1. Leitura analógica do sensor de fumo/gás MQ-2
+  nivelFumo = analogRead(PIN_MQ2_ANALOG);
+  bool gasDetetado = (nivelFumo > LIMIAR_FUMO);
+
+  // 2. Contagem de carros (Sensores IV Entrada e Saída)
+  int leituraEntrada = digitalRead(PIN_IV_ENTRADA);
+  int leituraSaida   = digitalRead(PIN_IV_SAIDA);
+
+  if (leituraEntrada == LOW && estadoAnteriorEntrada == HIGH && (agora - ultimoTempoEntrada > TEMPO_DEBOUNCE)) {
+    carrosNoTunel++;
+    ultimoTempoEntrada = agora;
+  }
+  if (leituraSaida == LOW && estadoAnteriorSaida == HIGH && (agora - ultimoTempoSaida > TEMPO_DEBOUNCE)) {
+    if (carrosNoTunel > 0) {
+      carrosNoTunel--;
+    }
+    ultimoTempoSaida = agora;
+  }
+  estadoAnteriorEntrada = leituraEntrada;
+  estadoAnteriorSaida   = leituraSaida;
+
+  // 3. Leitura periódica do DHT22 a cada 2 segundos
+  if (agora - ultimoCicloDHT >= intervaloDHT) {
+    ultimoCicloDHT = agora;
+    float h = dht.readHumidity();
+    float t = dht.readTemperature();
+
+    if (isnan(h) || isnan(t)) {
+      leituraDHTValida = false;
+    } else {
+      humidade = h;
+      temperatura = t;
+      leituraDHTValida = true;
+    }
+  }
+
+  // 4. Lógica de Decisão (Automático vs. Manual pelo Dashboard)
+  bool tempElevada = (leituraDHTValida && temperatura > TEMP_LIMITE);
+  bool emergenciaSensor = (gasDetetado || tempElevada);
+
+  if (!modoManual) {
+    alertaAtivo     = emergenciaSensor;
+    ventoinhaLigada = emergenciaSensor;
+    tunelFechado    = emergenciaSensor;
+  } else {
+    alertaAtivo = emergenciaSensor;
+  }
+
+  // 5. Atuação Física no Semáforo
+  if (tunelFechado || alertaAtivo) {
+    digitalWrite(PINO_SEM_VERDE, LOW);
+    digitalWrite(PINO_SEM_VERMELHO, HIGH);
+  } else {
+    digitalWrite(PINO_SEM_VERDE, HIGH);
+    digitalWrite(PINO_SEM_VERMELHO, LOW);
+  }
+
+  // 6. Buzzer e LED de Emergência (ciclo sincronizado 1,3s ON / 0,7s OFF)
+  if (alertaAtivo) {
+    if (estadoPulsoAlarme) {
+      if (agora - tempoAnteriorAlarme >= tempoAlarmeOn) {
+        desligarBuzzer();
+        digitalWrite(PINO_LED_EMERG, LOW);
+        estadoPulsoAlarme = false;
+        tempoAnteriorAlarme = agora;
+      }
+    } else {
+      if (agora - tempoAnteriorAlarme >= tempoAlarmeOff) {
+        tone(PINO_BUZZER, 1000);
+        digitalWrite(PINO_LED_EMERG, HIGH);
+        estadoPulsoAlarme = true;
+        tempoAnteriorAlarme = agora;
+      }
+    }
+  } else {
+    if (estadoPulsoAlarme) {
+      desligarBuzzer();
+    }
+    digitalWrite(PINO_LED_EMERG, LOW);
+    estadoPulsoAlarme = false;
+    tempoAnteriorAlarme = agora - tempoAlarmeOff;
+  }
+
+  // 7. Ventoinha com ligação e corte imediato (sem ruído PWM)
+  if (ventoinhaLigada) {
+    digitalWrite(PINO_VENTOINHA, HIGH);
+  } else {
+    digitalWrite(PINO_VENTOINHA, LOW);
+  }
+
+  // 8. Monitorização no Serial Monitor (115200 baud)
+  if (agora - ultimoCicloSerial >= intervaloSerial) {
+    ultimoCicloSerial = agora;
+
+    Serial.print("Fumo: ");
+    Serial.print(nivelFumo);
+    Serial.print(" | Temp: ");
+    
+    Serial.print(temperatura);
+    Serial.print(" C | Hum: ");
+    Serial.print(humidade);
+    Serial.print(" % | Carros: ");
+    Serial.print(carrosNoTunel);
+    Serial.print(" | Modo: ");
+    Serial.print(modoManual ? "MANUAL" : "AUTO");
+    Serial.print(" | Alerta: ");
+    Serial.println(alertaAtivo ? "SIM" : "NAO");
+  }
+}
