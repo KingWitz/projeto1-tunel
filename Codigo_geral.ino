@@ -236,6 +236,7 @@ void atualizarTFT(bool emergencia, bool pulsoLigado) {
   int estado = !emergencia ? 0 : (pulsoLigado ? 1 : 2);
   if (estado == ultimoEstado) return;
   ultimoEstado = estado;
+  Serial.printf("TFT estado: %d\n", estado);
 
   if (estado == 0) {
     sinal_smile();
