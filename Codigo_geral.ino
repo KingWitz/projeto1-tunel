@@ -28,6 +28,7 @@ const int PINO_BUZZER       = 5;
 const int PINO_LED_EMERG    = 6;
 const int PINO_SEM_VERDE    = 7;
 const int PINO_SEM_VERMELHO = 18;
+const int PINO_LED_MANUAL   = 8;   // LED amarelo: aceso em modo manual (GPIO8 = strapping; se der problema, usa outro pino livre)
 
 const int PIN_IV_ENTRADA    = 21;
 const int PIN_IV_SAIDA      = 15;  // GPIO15 = strapping + LED da placa: se der leituras estranhas, muda de pino
@@ -53,11 +54,11 @@ const int SETA_DIR = -1;           // 1 = direita, -1 = esquerda
 // Posições dos servos
 const int S1_ABERTO   = 90;
 const int S1_FECHADO  = 0;
-const int S2_REPOUSO  = 0;
+const int S2_REPOUSO  = 5;
 const int S2_EMERG    = 90;
 
 // 4. Limiares
-const int LIMIAR_FUMO    = 1500;
+const int LIMIAR_FUMO    = 2000;
 const float TEMP_LIMITE  = 30.0;
 const int MAX_CARROS     = 10;
 
@@ -88,7 +89,10 @@ unsigned long ultimoSensorAlto = 0;
 // Lotação
 int carrosNoTunel = 0;
 bool lotacaoExcedida = false;
-bool carroNaEntrada = false;
+bool carroNaEntrada = false;        // com temporizador de segurança (sensor preso)
+bool carroNaEntradaBruto = false;   // leitura real do IV, sem temporizador
+bool cancelaFechada = false;        // true = a cancela está a ser mandada fechar (nada entra)
+bool janelaCapturaAtiva = false;    // true = dentro dos 2 s em que o IV ainda pode "capturar" um carro
 int leituraEntrada = HIGH;
 int leituraSaida = HIGH;
 
@@ -101,6 +105,8 @@ bool emergenciaBotao  = false;
 bool emergenciaRemota = false;
 bool perigoManual = false;
 bool perigoManualAtivo = false;
+bool emergenciaMantida = false;   // emergência por sensores que continua depois de entrar em modo manual
+bool modoManualAnterior = false;
 
 // Pedidos em modo manual
 bool ventoinhaManual = false;
@@ -236,7 +242,6 @@ void atualizarTFT(bool emergencia, bool pulsoLigado) {
   int estado = !emergencia ? 0 : (pulsoLigado ? 1 : 2);
   if (estado == ultimoEstado) return;
   ultimoEstado = estado;
-  Serial.printf("TFT estado: %d\n", estado);
 
   if (estado == 0) {
     sinal_smile();
@@ -288,6 +293,22 @@ void registarEventoBucket(String estado, String motivo) {
   Serial.println(">>> EVENTO REGISTADO NO BUCKET: " + estado + " (" + motivo + ")");
 }
 
+// ======================= FORÇAR REPOUSO =======================
+// Cancela qualquer emergência e põe o sistema em repouso. Fica em modo manual para que
+// os sensores (que ainda podem estar altos) não voltem a disparar o alarme de imediato.
+// Para voltar ao automático, carrega no botão do modo manual.
+void ForcarRepouso() {
+  emergenciaBotao   = false;
+  emergenciaRemota  = false;
+  perigoManual      = false;
+  emergenciaMantida = false;
+  ventoinhaManual   = false;
+  fecharManual      = false;
+  modoManual        = true;
+  modoManualAnterior = true;   // evita que a entrada em manual volte a "herdar" a emergência
+  Serial.println(">>> REPOUSO FORCADO (modo manual ativo)");
+}
+
 // ======================= BOTÕES =======================
 void LerBotoes() {
   // Botão de emergência (toggle)
@@ -309,12 +330,15 @@ void LerBotoes() {
     Serial.println(modoManual ? "MANUAL ATIVO" : "AUTOMATICO");
   }
 
-  // Botão 2: liga/desliga o PERIGO (só em modo manual)
+  // Botão 2 (mudança de estado):
+  //  - com emergência ativa (seja qual for a causa): força o sistema para REPOUSO
+  //  - sem emergência e em modo manual: ativa o PERIGO manual
   if (botaoPressionado(PINO_BOTAO_PERIGO, estadoAnteriorPerigo, ultimoTempoPerigo)) {
-    if (modoManual) {
-      perigoManual = !perigoManual;
-      Serial.print(">>> BOTAO PERIGO MANUAL: ");
-      Serial.println(perigoManual ? "ATIVADO" : "DESATIVADO");
+    if (alerta) {
+      ForcarRepouso();
+    } else if (modoManual) {
+      perigoManual = true;
+      Serial.println(">>> BOTAO PERIGO MANUAL: ATIVADO");
     } else {
       Serial.println(">>> BOTAO PERIGO IGNORADO: ativa primeiro o modo manual");
     }
@@ -331,7 +355,8 @@ void SistemaLotacao() {
   leituraSaida   = digitalRead(PIN_IV_SAIDA);
 
   if (leituraEntrada == LOW && estadoAnteriorEntrada == HIGH && (agora - ultimoTempoEntrada > TEMPO_DEBOUNCE)) {
-    carrosNoTunel++;
+    // Só entra um carro se a cancela estiver aberta (ou se a captura o deixar passar)
+    if (!cancelaFechada || janelaCapturaAtiva) carrosNoTunel++;
     ultimoTempoEntrada = agora;
   }
   if (leituraSaida == LOW && estadoAnteriorSaida == HIGH && (agora - ultimoTempoSaida > TEMPO_DEBOUNCE)) {
@@ -345,7 +370,8 @@ void SistemaLotacao() {
 
   // Carro debaixo da cancela (se o IV ficar preso em LOW, não bloqueia para sempre)
   static unsigned long inicioCarroEntrada = 0;
-  carroNaEntrada = (leituraEntrada == LOW);
+  carroNaEntradaBruto = (leituraEntrada == LOW);
+  carroNaEntrada = carroNaEntradaBruto;
   if (carroNaEntrada) {
     if (inicioCarroEntrada == 0) inicioCarroEntrada = agora;
     if (agora - inicioCarroEntrada > TEMPO_MAX_CARRO_BARREIRA) carroNaEntrada = false;
@@ -420,9 +446,21 @@ int DetetarAlerta() {
 // ======================= DECISÃO DE ESTADO =======================
 // Junta sensores, botões, dashboard, modo manual e lotação
 void AvaliarEstado() {
+  // Ao entrar em modo manual, uma emergência por sensores que já estava ativa é MANTIDA
+  // (não é cancelada). Ao voltar ao automático, os sensores voltam a mandar.
+  if (modoManual && !modoManualAnterior) emergenciaMantida = sensorLatch;
+  if (!modoManual) emergenciaMantida = false;
+  modoManualAnterior = modoManual;
+
   perigoManualAtivo = (modoManual && perigoManual);
-  bool emergenciaTotal  = (sensorLatch || emergenciaBotao || emergenciaRemota || perigoManualAtivo);
-  bool forcarEmergencia = (emergenciaBotao || emergenciaRemota || perigoManualAtivo);
+
+  // Em automático mandam os sensores; em manual só conta a emergência que já vinha de trás
+  // (novas leituras de fumo/temperatura são ignoradas)
+  bool sensoresAtivos = modoManual ? emergenciaMantida : sensorLatch;
+
+  bool emergenciaTotal  = (sensoresAtivos || emergenciaBotao || emergenciaRemota || perigoManualAtivo);
+  bool forcarEmergencia = (emergenciaBotao || emergenciaRemota || perigoManualAtivo ||
+                           (modoManual && emergenciaMantida));
 
   alerta = emergenciaTotal;
 
@@ -430,8 +468,8 @@ void AvaliarEstado() {
     ventoinhaLigada = emergenciaTotal;
     tunelFechado    = (emergenciaTotal || lotacaoExcedida);
   } else {
-    // Modo manual: ventoinha e cancela seguem o pedido manual,
-    // mas a lotação continua a fechar o túnel
+    // Modo manual (sem emergência forçada): ventoinha e cancela seguem o pedido manual
+    // e os sensores são ignorados; só a lotação continua a fechar o túnel
     ventoinhaLigada = ventoinhaManual;
     tunelFechado    = (fecharManual || lotacaoExcedida);
   }
@@ -440,8 +478,11 @@ void AvaliarEstado() {
 // ======================= SISTEMA DE SINALIZAÇÃO =======================
 // Semáforo, LED de emergência, buzzer e TFT
 void SistemaSinalizacao() {
-  // Semáforo
-  if (tunelFechado || alerta) {
+  // LED amarelo: aceso enquanto o modo manual estiver ativo (botão ou dashboard)
+  digitalWrite(PINO_LED_MANUAL, modoManual ? HIGH : LOW);
+
+  // Semáforo: vermelho em emergência, lotação máxima ou túnel fechado
+  if (tunelFechado || alerta || lotacaoExcedida) {
     digitalWrite(PINO_SEM_VERDE, LOW);
     digitalWrite(PINO_SEM_VERMELHO, HIGH);
   } else {
@@ -481,9 +522,83 @@ void SistemaSinalizacao() {
 
 // ======================= SISTEMA DE REAÇÃO A PERIGO =======================
 // Cancelas e ventoinha
+// A sinalização arranca logo; as cancelas e a ventoinha entram depois, de forma
+// escalonada, para os picos de corrente não coincidirem (evita brownout/reset).
+// Ajusta estes tempos se necessário (0 = sem atraso).
+const unsigned long ATRASO_SERVOS     = 600;    // ms depois do início do alerta
+const unsigned long ATRASO_VENTOINHA  = 1200;   // ms depois do início do alerta
+
+// Em emergência ou lotação máxima, o IV de entrada só é "ouvido" durante este tempo
+// depois de o fecho começar. Se detetar algo nesta janela, a cancela fica aberta até
+// o IV deixar de detetar. Se não detetar nada, a cancela fecha e ignora o IV até o
+// fecho automático acabar.
+const unsigned long JANELA_CARRO_EMERG = 2000;  // ms
+
+unsigned long inicioAlerta = 0;
+bool alertaAnterior = false;
+unsigned long inicioFecho = 0;      // início do fecho automático (emergência OU lotação)
+bool fechoAutoAnterior = false;
+bool carroRetido = false;   // true = o IV apanhou algo na janela inicial e a cancela espera que saia
+unsigned long inicioRetencao = 0;
+// Segurança: se o IV ficar a detetar durante todo este tempo, a cancela fecha na mesma
+// (evita ficar aberta para sempre com um sensor avariado). Aumenta se quiseres.
+const unsigned long TEMPO_MAX_RETENCAO_EMERG = 30000;  // ms
+
 void SistemaReacaoPerigo() {
-  digitalWrite(PINO_VENTOINHA, ventoinhaLigada ? HIGH : LOW);
-  atualizarServos(alerta, tunelFechado, carroNaEntrada);
+  // Regista o instante em que o alerta começou
+  if (alerta && !alertaAnterior) {
+    inicioAlerta = agora;
+  }
+  alertaAnterior = alerta;
+
+  // Fecho automático = emergência OU lotação máxima.
+  // Quando começa (túnel passa de aberto a fechado), abre-se a janela de captura do IV.
+  bool fechoAuto = (alerta || lotacaoExcedida);
+  if (fechoAuto && !fechoAutoAnterior) {
+    inicioFecho = agora;
+    carroRetido = false;
+  }
+  fechoAutoAnterior = fechoAuto;
+
+  // Sem alerta não há atraso nenhum (modo manual e lotação reagem logo)
+  bool servosProntos    = !alerta || (agora - inicioAlerta >= ATRASO_SERVOS);
+  bool ventoinhaPronta  = !alerta || (agora - inicioAlerta >= ATRASO_VENTOINHA);
+
+  // Ventoinha
+  digitalWrite(PINO_VENTOINHA, (ventoinhaLigada && ventoinhaPronta) ? HIGH : LOW);
+
+  // Servos: enquanto espera, a saída de emergência não abre e a cancela só
+  // fica fechada se já havia motivo anterior (lotação ou pedido manual)
+  bool abrirSaida   = alerta && servosProntos;
+  bool fecharCancela = servosProntos ? tunelFechado
+                                     : (lotacaoExcedida || (modoManual && fecharManual));
+
+  // Em emergência ou lotação máxima:
+  //  - se o IV detetar algo dentro da janela inicial, a cancela fica aberta até o IV libertar
+  //  - se não detetar nada na janela, qualquer deteção posterior é ignorada
+  bool carroSegura;
+  if (fechoAuto) {
+    bool dentroDaJanela = (agora - inicioFecho <= JANELA_CARRO_EMERG);
+    // Usa a leitura bruta: um obstáculo que já lá estava antes do alerta conta na mesma
+    if (!carroRetido && dentroDaJanela && carroNaEntradaBruto) {
+      carroRetido = true;                // apanhou algo a tempo
+      inicioRetencao = agora;
+    }
+    // Liberta quando o obstáculo sai (ou, por segurança, se o IV ficar preso demasiado tempo)
+    if (carroRetido && (!carroNaEntradaBruto || (agora - inicioRetencao > TEMPO_MAX_RETENCAO_EMERG))) {
+      carroRetido = false;
+    }
+    carroSegura = carroRetido;
+  } else {
+    carroRetido = false;
+    carroSegura = carroNaEntrada;   // fora de emergência: comportamento normal
+  }
+
+  // Estados usados pela contagem de carros no próximo ciclo do loop
+  cancelaFechada     = fecharCancela && !carroSegura;
+  janelaCapturaAtiva = fechoAuto && (agora - inicioFecho <= JANELA_CARRO_EMERG);
+
+  atualizarServos(abrirSaida, fecharCancela, carroSegura);
 }
 
 // ======================= BUCKET (no fim do loop) =======================
@@ -493,10 +608,10 @@ void GerirBucket() {
   String estadoAtual = "NORMAL";
   String motivoAtual = "Condicoes normais";
 
-  if (gasDetetado) {
+  if (!modoManual && gasDetetado) {
     estadoAtual = "ALARME_FUMO";
     motivoAtual = "Fumo/Gas acima do limite";
-  } else if (tempElevada) {
+  } else if (!modoManual && tempElevada) {
     estadoAtual = "ALARME_TEMP";
     motivoAtual = "Temperatura acima de " + String(TEMP_LIMITE, 0) + "C";
   } else if (emergenciaBotao) {
@@ -508,7 +623,7 @@ void GerirBucket() {
   } else if (perigoManualAtivo) {
     estadoAtual = "PERIGO_MANUAL";
     motivoAtual = "Perigo ativado pelo botao em modo manual";
-  } else if (sensorLatch) {
+  } else if ((!modoManual && sensorLatch) || (modoManual && emergenciaMantida)) {
     estadoAtual = "ALARME_MANTIDO";
     motivoAtual = "Alarme mantido (tempo minimo de emergencia)";
   } else if (lotacaoExcedida) {
@@ -569,6 +684,8 @@ void setup() {
   pinMode(PINO_LED_EMERG, OUTPUT);
   pinMode(PINO_SEM_VERDE, OUTPUT);
   pinMode(PINO_SEM_VERMELHO, OUTPUT);
+  pinMode(PINO_LED_MANUAL, OUTPUT);
+  digitalWrite(PINO_LED_MANUAL, LOW);
 
   // Evita contar um "carro" falso no arranque
   estadoAnteriorEntrada = digitalRead(PIN_IV_ENTRADA);
